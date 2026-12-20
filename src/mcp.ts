@@ -3,7 +3,9 @@ import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/
 import { z } from "zod";
 import type { Env, Props } from "./env";
 import { allowedLogin } from "./env";
-import { garminGet, GarminError, type Query } from "./garmin";
+import { garminGet, garminGetBytes, GarminError, type Query } from "./garmin";
+import { decodeFit, fitFromDownload, pace, summarise } from "./fit";
+import { trainingLog } from "./log";
 import { chunkRange, daySpan, MAX_CHUNK_DAYS, MAX_RANGE_DAYS, mergeChunks } from "./ranges";
 
 const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Use YYYY-MM-DD");
@@ -135,6 +137,68 @@ function buildServer(env: Env): McpServer {
 
   tool("get_activity_workouts", "Sets and reps logged for a strength workout activity.", { activityId: z.union([z.number().int(), z.string().regex(/^\d+$/)]) },
     (a) => [`/activity-service/activity/${a.activityId}/workouts`]);
+
+  const activityId = z.union([z.number().int(), z.string().regex(/^\d+$/)]);
+
+  server.registerTool(
+    "get_activity_splits",
+    {
+      description:
+        "Lap-by-lap breakdown of one activity, read from its original FIT file: each lap or workout step " +
+        "(warm-up, intervals, recoveries, cool-down) with distance, time, pace, HR, cadence, power and climb, " +
+        "plus per-km splits and aerobic decoupling. Use this to see how an interval or tempo session actually went. " +
+        "If it fails on a very long activity, call it again with km_splits: false (laps only).",
+      inputSchema: {
+        activityId,
+        km_splits: z.boolean().default(true).describe("Also compute per-km splits and HR drift from the per-second data."),
+      },
+      annotations: { readOnlyHint: true, openWorldHint: true },
+    },
+    (async (args: { activityId: number | string; km_splits: boolean }) => {
+      try {
+        const zip = await garminGetBytes(env, `/download-service/files/activity/${args.activityId}`);
+        const fit = await fitFromDownload(zip);
+        const data = decodeFit(fit, { records: args.km_splits });
+        return result({ activityId: Number(args.activityId), ...summarise(data, { kmSplits: args.km_splits }) });
+      } catch (err) {
+        return failure(err);
+      }
+    }) as never,
+  );
+
+  server.registerTool(
+    "get_training_log",
+    {
+      description:
+        "Compact training log for a date range (up to a year): one short row per activity with type, distance, " +
+        "time, pace, HR, training load and effect, and for strength sessions every exercise with sets, reps and top " +
+        "weight. Prefer this over search_activities for weekly reviews, trends and progress questions.",
+      inputSchema: {
+        startDate: date.describe("First day, inclusive (YYYY-MM-DD)"),
+        endDate: date.describe("Last day, inclusive (YYYY-MM-DD)"),
+        activityType: z.string().optional().describe("Optional parent type filter, e.g. running, fitness_equipment."),
+      },
+      annotations: { readOnlyHint: true, openWorldHint: true },
+    },
+    (async (args: { startDate: string; endDate: string; activityType?: string }) => {
+      try {
+        if (!(daySpan(args.startDate, args.endDate) >= 1)) throw new GarminError(400, "endDate must be on or after startDate.");
+        if (daySpan(args.startDate, args.endDate) > 400) throw new GarminError(400, "Ask for at most about a year at a time.");
+        const rows: unknown[] = [];
+        for (let start = 0; start < 2000; start += 100) {
+          const page = (await garminGet(env, "/activitylist-service/activities/search/activities", {
+            startDate: args.startDate, endDate: args.endDate, activityType: args.activityType, start, limit: 100,
+          })) as unknown[] | null;
+          if (!Array.isArray(page) || page.length === 0) break;
+          rows.push(...page);
+          if (page.length < 100) break;
+        }
+        return result(trainingLog(rows));
+      } catch (err) {
+        return failure(err);
+      }
+    }) as never,
+  );
 
   tool("list_activity_types", "Activity type keys and their parents, for filtering search_activities.", {},
     () => ["/activity-service/activity/activityTypes/simple"]);

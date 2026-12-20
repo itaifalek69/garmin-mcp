@@ -54,6 +54,26 @@ async function bearerToken(env: Env, forceRefresh = false): Promise<string> {
 
 export type Query = Record<string, string | number | undefined>;
 
+async function authedFetch(env: Env, url: URL, accept: string): Promise<Response> {
+  let token = await bearerToken(env);
+  let res = await fetch(url, { headers: { Accept: accept, Authorization: `Bearer ${token}` } });
+  if (res.status === 401) {
+    token = await bearerToken(env, true);
+    res = await fetch(url, { headers: { Accept: accept, Authorization: `Bearer ${token}` } });
+  }
+  if (!res.ok) {
+    const body = (await res.text()).slice(0, 300);
+    throw new GarminError(res.status, `Garmin API ${res.status} for ${url.pathname}: ${body}`);
+  }
+  return res;
+}
+
+/** GET a Personal API path and return the raw bytes (activity file downloads). */
+export async function garminGetBytes(env: Env, path: string): Promise<Uint8Array> {
+  const res = await authedFetch(env, new URL(BASE_URL + path), "*/*");
+  return new Uint8Array(await res.arrayBuffer());
+}
+
 /** GET a Personal API path and return parsed JSON (null for an empty body). */
 export async function garminGet(env: Env, path: string, query: Query = {}): Promise<unknown> {
   const url = new URL(BASE_URL + path);

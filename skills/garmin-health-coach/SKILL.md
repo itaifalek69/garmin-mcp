@@ -23,13 +23,23 @@ answer like a coach, not a data dump.
 
 ## Which tools for which question
 
+Two tools do most of the work:
+
+- **`get_training_log`**: a compact row per activity (runs with pace, HR zones and load; strength
+  sessions with every exercise, sets, reps and top weight). It handles up to a year in one call, so
+  use it for weekly reviews, trends and progress instead of `search_activities`.
+- **`get_activity_splits`**: the lap-by-lap story of one session from its FIT file (warm-up,
+  each interval, recoveries, cool-down), plus per-km splits and HR drift. Use it whenever the user
+  asks how a specific run went, or to check an interval session against its plan.
+
 | Question | Tools |
 |---|---|
 | "How was my week?" / "Check my week against my plan" | `get_daily_summaries`, `search_activities`, `get_sleep_summaries`, then `get_activity_workouts` for any strength sessions |
 | "Should I train hard today?" | `get_sleep_summaries` (last 3 nights), `get_hrv_summaries` (last 7 days), `get_body_battery` (last 2 days), `get_daily_summaries` (resting HR, last 7 days) |
 | "How did I sleep?" | `get_sleep_summaries`, then `get_sleep_detail` for one night if asked why |
 | "Did my walk/run hit my zone?" | `search_activities` (average HR, time in zones), `get_heart_rate_zones` |
-| "How's my gym progress?" | `search_activities` with `activityType: "fitness_equipment"`, then `get_activity_workouts` per session |
+| "How's my gym progress?" | `get_training_log` over 8–12 weeks, then compare top weight and reps per exercise |
+| "How did my interval/tempo run go?" | `get_training_log` to find it, then `get_activity_splits` |
 | "Is my weight going down?" | `get_weight` over 4–8 weeks. Look at the trend, not single days |
 
 ## Reading the numbers
