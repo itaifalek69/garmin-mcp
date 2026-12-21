@@ -8,6 +8,10 @@ export interface Env {
   /** Optional. Only needed to pin one address when the Worker answers on several. */
   PUBLIC_URL?: string;
   GARMIN_API_KEY: string;
+  /** Optional. Intervals.icu API key: turns on the intervals_* tools (plan workouts that sync to the watch). */
+  INTERVALS_API_KEY?: string;
+  /** Optional. Intervals.icu athlete ID, e.g. i123456. Defaults to the key's own athlete. */
+  INTERVALS_ATHLETE_ID?: string;
   GITHUB_CLIENT_ID: string;
   GITHUB_CLIENT_SECRET: string;
 }

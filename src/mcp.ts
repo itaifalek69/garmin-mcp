@@ -5,6 +5,7 @@ import type { Env, Props } from "./env";
 import { allowedLogin } from "./env";
 import { garminGet, garminGetBytes, GarminError, type Query } from "./garmin";
 import { activityStream, decodeFit, fitFromDownload, pace, strengthSets, summarise } from "./fit";
+import { registerIntervalsTools } from "./intervals";
 import { trainingLog } from "./log";
 import { chunkRange, daySpan, MAX_CHUNK_DAYS, MAX_RANGE_DAYS, mergeChunks } from "./ranges";
 
@@ -379,6 +380,8 @@ function buildServer(env: Env): McpServer {
 
   tool("get_profile_settings", "Profile settings: units, time zone, height, weight, etc.", {},
     () => ["/userprofile-service/userprofile/settings"]);
+
+  if (env.INTERVALS_API_KEY) registerIntervalsTools(server, env);
 
   return server;
 }

@@ -18,6 +18,9 @@
   //   GARMIN_API_KEY        – Garmin Connect personal API key
   //   GITHUB_CLIENT_ID      – GitHub OAuth app client ID
   //   GITHUB_CLIENT_SECRET  – GitHub OAuth app client secret
+  // Optional, for planning workouts that sync to the watch through Intervals.icu:
+  //   INTERVALS_API_KEY     – Intervals.icu API key (Settings > Developer Settings)
+  //   INTERVALS_ATHLETE_ID  – Intervals.icu athlete ID, e.g. i123456
   // Optional: to pin one address when the Worker has several (say a custom domain and workers.dev),
   // add  "vars": { "PUBLIC_URL": "https://your.domain" }  above.
 }
