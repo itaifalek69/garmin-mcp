@@ -23,8 +23,12 @@ Claude ──OAuth (GitHub sign-in, only you)──▶ Worker /mcp ──Bearer 
   token, caches it in KV, and refreshes it an hour before it expires.
 - **`/mcp` is locked.** Claude has to sign in through OAuth, which sends you to GitHub, and only the
   GitHub account in `ALLOWED_GITHUB_LOGIN` gets through. If it isn't set, nobody does.
-- **Read-only.** Every tool is a `GET`. Names, profile photos and GPS coordinates are stripped from
-  responses before they reach Claude.
+- **Read-only on Garmin.** Every Garmin tool is a `GET`. Names, profile photos and GPS coordinates are
+  stripped from responses before they reach Claude.
+- **Optional: workouts to your watch through [Intervals.icu](https://intervals.icu).** Garmin's Personal
+  API can't write, and its Training API is only for approved partners. Intervals.icu is one of those
+  partners: add an Intervals.icu API key and Claude can plan structured workouts there, which
+  Intervals.icu sends to your Garmin calendar and watch. Claude can also read your fitness, fatigue and form.
 
 ## What it costs
 
@@ -56,6 +60,8 @@ Claude ──OAuth (GitHub sign-in, only you)──▶ Worker /mcp ──Bearer 
 | `get_training_readiness`, `get_training_status`, `get_health_status`, `get_respiration`, `get_performance_metrics`, `get_personal_records` | Readiness, training status and load, overnight health status, breathing rate, race predictions, lactate threshold, Endurance/Hill Score, PRs. These use Garmin Connect endpoints that Garmin doesn't document for the Personal API, so some may answer 403/404 |
 | `garmin_api_get` | Any other read-only Garmin Connect endpoint, as raw JSON |
 | `get_heart_rate_zones`, `get_profile_settings` | Settings |
+| `intervals_upsert_workout`, `intervals_delete_workout`, `intervals_list_planned` | *Optional (Intervals.icu).* Plan structured workouts that sync to your Garmin watch |
+| `intervals_get_fitness`, `intervals_api_get` | *Optional (Intervals.icu).* Fitness (CTL), fatigue (ATL), form and ramp rate per day; any other Intervals.icu read |
 
 Date-range tools accept up to a year. Garmin's API only allows 28 days per request, so the server
 splits longer ranges into 28-day requests and merges the results.
@@ -96,6 +102,8 @@ Cloudflare → your Worker → **Settings → Variables and Secrets → Add**, t
 | `GARMIN_API_KEY` | from step 1 |
 | `GITHUB_CLIENT_ID` | from step 4 |
 | `GITHUB_CLIENT_SECRET` | from step 4 |
+| `INTERVALS_API_KEY` | *Optional.* See [Workouts to your watch](#optional-workouts-to-your-watch-via-intervalsicu) |
+| `INTERVALS_ATHLETE_ID` | *Optional.* Your Intervals.icu athlete ID, e.g. `i123456` |
 
 ### 6. Connect Claude
 [claude.ai/customize/connectors](https://claude.ai/customize/connectors) → **Add custom
@@ -148,6 +156,18 @@ add `ALLOWED_GITHUB_LOGIN` as a secret (step 5). Until you do, sign-in is refuse
 no longer needed; you can still set it under `vars` in `wrangler.jsonc` to pin one address if your
 Worker has a custom domain as well as `workers.dev`.
 
+## Optional: workouts to your watch via Intervals.icu
+
+1. Sign up at [intervals.icu](https://intervals.icu) (free) and connect Garmin Connect in **Settings**.
+2. In the Garmin Connect section of **Settings**, tick **Upload planned workouts**. Intervals.icu then
+   sends the next 7 days of planned workouts to your Garmin calendar every day.
+3. In **Settings → Developer Settings**, generate an **API key** and note your **Athlete ID**.
+4. Add them as the `INTERVALS_API_KEY` and `INTERVALS_ATHLETE_ID` secrets, then reconnect the connector in
+   Claude so it sees the new tools. Without `INTERVALS_API_KEY` these tools don't appear.
+
+Heart-rate targets reach the watch most reliably; pace targets have occasionally been dropped on the way
+to Garmin, so check the first workout on the watch.
+
 ## Security notes
 
 - Secrets live only in Cloudflare (or your git-ignored `.dev.vars`). None are in the repo.
@@ -155,6 +175,8 @@ Worker has a custom domain as well as `workers.dev`.
 - The Garmin key expires on the date you picked. Make a new one and update `GARMIN_API_KEY`. The
   cached token is tied to the key, so it refreshes by itself.
 - The Personal API is for your own data. Each person runs their own copy with their own key.
+- The Intervals.icu key can change your Intervals.icu calendar (only the `intervals_*` write tools use
+  that). Revoke it in Intervals.icu's Developer Settings to cut it off.
 
 ## Credits
 

@@ -11,3 +11,7 @@ GITHUB_CLIENT_SECRET=
 
 # Your GitHub username: the only account allowed to sign in.
 ALLOWED_GITHUB_LOGIN=
+
+# Optional: Intervals.icu API key and athlete ID (Settings > Developer Settings), for workouts to the watch.
+INTERVALS_API_KEY=
+INTERVALS_ATHLETE_ID=
