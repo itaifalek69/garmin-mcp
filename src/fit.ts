@@ -13,6 +13,7 @@ const MSG_LAP = 19;
 const MSG_RECORD = 20;
 const MSG_WORKOUT_STEP = 27;
 const MSG_SET = 225;
+const MSG_TIME_IN_ZONE = 216;
 
 const INTENSITY = ["active", "rest", "warmup", "cooldown", "recovery", "interval", "other"];
 const LAP_TRIGGER = ["manual", "time", "distance", "position_start", "position_lap", "position_waypoint", "position_marked", "session_end", "fitness_equipment"];
@@ -63,17 +64,44 @@ export async function fitFromDownload(bytes: Uint8Array): Promise<Uint8Array> {
 type Field = { num: number; size: number; base: number };
 type Def = { global: number; little: boolean; fields: Field[]; devSize: number; total: number; wanted: boolean; rec?: RecLayout };
 type Slot = { off: number; f: Field } | undefined;
-type RecLayout = { ts: Slot; dist: Slot; hr: Slot; alt: Slot; altEnh: Slot; spd: Slot; spdEnh: Slot };
+type RecLayout = { ts: Slot; dist: Slot; hr: Slot; alt: Slot; altEnh: Slot; spd: Slot; spdEnh: Slot; extra?: [keyof RecordExtras, Slot, number][] };
 type Msg = Record<number, number | string | number[] | undefined>;
 
-const WANTED = new Set([MSG_SESSION, MSG_LAP, MSG_RECORD, MSG_WORKOUT_STEP, MSG_SET]);
+const WANTED = new Set([MSG_SESSION, MSG_LAP, MSG_RECORD, MSG_WORKOUT_STEP, MSG_SET, MSG_TIME_IN_ZONE]);
 
-/** uint16 array field (set.category / set.category_subtype), invalid entries dropped. */
-function readU16Array(dv: DataView, off: number, f: Field, little: boolean): number[] | undefined {
+/** Optional per-second columns, decoded only when asked for (they cost CPU). Field number and divisor. */
+const RECORD_EXTRAS = {
+  cad: [4, 1], // cadence (strides/min for running) – fractional part added from field 53
+  pwr: [7, 1], // W
+  vo: [39, 10], // vertical oscillation, mm
+  gct: [41, 10], // ground contact (stance) time, ms
+  vr: [83, 100], // vertical ratio, %
+  gctBal: [84, 100], // ground contact balance, % left
+  stepLen: [85, 10], // mm
+  resp: [108, 100], // breaths/min
+  temp: [13, 1], // °C
+} as const;
+export type RecordExtras = { -readonly [K in keyof typeof RECORD_EXTRAS]: number[] } & { fcad: number[] };
+
+function baseSize(base: number) {
+  switch (base) {
+    case 0x00: case 0x01: case 0x02: case 0x0a: case 0x0d: return 1;
+    case 0x83: case 0x84: case 0x8b: return 2;
+    case 0x85: case 0x86: case 0x88: case 0x8c: return 4;
+    case 0x89: case 0x8e: case 0x8f: case 0x90: return 8;
+    default: return 0;
+  }
+}
+
+/** A field value; numeric fields that hold several elements come back as arrays (invalid entries dropped). */
+function readField(dv: DataView, bytes: Uint8Array, off: number, f: Field, little: boolean): number | string | number[] | undefined {
+  const bs = baseSize(f.base);
+  if (bs === 0 || f.size <= bs) return readValue(dv, bytes, off, f, little);
   const out: number[] = [];
-  for (let i = 0; i + 2 <= f.size; i += 2) {
-    const v = dv.getUint16(off + i, little);
-    if (v !== 0xffff) out.push(v);
+  const one = { num: f.num, size: bs, base: f.base };
+  for (let i = 0; i + bs <= f.size; i += bs) {
+    const v = readValue(dv, bytes, off + i, one, little);
+    if (typeof v === "number") out.push(v);
   }
   return out.length ? out : undefined;
 }
@@ -99,13 +127,18 @@ function readValue(dv: DataView, bytes: Uint8Array, off: number, f: Field, littl
 }
 
 /** Per-second samples as columns (NaN = missing): time (FIT s), distance m, HR, altitude m, speed m/s. */
-export type Records = { t: number[]; d: number[]; hr: number[]; alt: number[]; spd: number[] };
-export type FitData = { sessions: Msg[]; laps: Msg[]; steps: Msg[]; sets: Msg[]; records: Records };
+export type Records = { t: number[]; d: number[]; hr: number[]; alt: number[]; spd: number[]; x?: RecordExtras };
+export type FitData = { sessions: Msg[]; laps: Msg[]; steps: Msg[]; sets: Msg[]; zones: Msg[]; records: Records };
 
-export function decodeFit(bytes: Uint8Array, opts: { records?: boolean } = {}): FitData {
+export function decodeFit(bytes: Uint8Array, opts: { records?: boolean; extras?: boolean } = {}): FitData {
   const wantRecords = opts.records !== false;
+  const wantExtras = wantRecords && opts.extras === true;
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const out: FitData = { sessions: [], laps: [], steps: [], sets: [], records: { t: [], d: [], hr: [], alt: [], spd: [] } };
+  const out: FitData = { sessions: [], laps: [], steps: [], sets: [], zones: [], records: { t: [], d: [], hr: [], alt: [], spd: [] } };
+  if (wantExtras) {
+    out.records.x = { fcad: [] } as unknown as RecordExtras;
+    for (const k of Object.keys(RECORD_EXTRAS) as (keyof typeof RECORD_EXTRAS)[]) out.records.x[k] = [];
+  }
   let fileStart = 0;
 
   // A download can hold several chained FIT files; read them all.
@@ -147,6 +180,11 @@ export function decodeFit(bytes: Uint8Array, opts: { records?: boolean } = {}): 
             return undefined;
           };
           d.rec = { ts: at(253), dist: at(5), hr: at(3), alt: at(2), altEnh: at(78), spd: at(6), spdEnh: at(73) };
+          if (wantExtras) {
+            d.rec.extra = (Object.entries(RECORD_EXTRAS) as [keyof typeof RECORD_EXTRAS, readonly [number, number]][])
+              .map(([k, [num, div]]) => [k, at(num), div] as [keyof RecordExtras, Slot, number]);
+            d.rec.extra.push(["fcad", at(53), 128]);
+          }
         }
         defs[local] = d;
         continue;
@@ -179,17 +217,15 @@ export function decodeFit(bytes: Uint8Array, opts: { records?: boolean } = {}): 
         const hr = get(L.hr); rc.hr.push(hr ?? NaN);
         const alt = get(L.altEnh) ?? get(L.alt); rc.alt.push(alt === undefined ? NaN : alt / 5 - 500);
         const spd = get(L.spdEnh) ?? get(L.spd); rc.spd.push(spd === undefined ? NaN : spd / 1000);
+        if (L.extra && rc.x) for (const [k, sl, div] of L.extra) { const v = get(sl); rc.x[k].push(v === undefined ? NaN : v / div); }
         p += def.total;
         continue;
       }
 
       const msg: Msg = {};
       let q = p;
-      const isSet = def.global === MSG_SET;
       for (const f of def.fields) {
-        msg[f.num] = isSet && (f.num === 7 || f.num === 8) && (f.base === 0x84 || f.base === 0x8b)
-          ? readU16Array(dv, q, f, def.little)
-          : readValue(dv, bytes, q, f, def.little);
+        msg[f.num] = readField(dv, bytes, q, f, def.little);
         q += f.size;
       }
       p += def.total;
@@ -198,7 +234,8 @@ export function decodeFit(bytes: Uint8Array, opts: { records?: boolean } = {}): 
 
       if (def.global === MSG_LAP) out.laps.push(msg);
       else if (def.global === MSG_SESSION) out.sessions.push(msg);
-      else if (isSet) out.sets.push(msg);
+      else if (def.global === MSG_SET) out.sets.push(msg);
+      else if (def.global === MSG_TIME_IN_ZONE) out.zones.push(msg);
       else out.steps.push(msg);
     }
     fileStart = end + 2; // skip file CRC
@@ -234,25 +271,95 @@ function cadenceSpm(m: Msg, cadenceField: number, fractionalField: number, isRun
 
 export type ActivitySplits = ReturnType<typeof summarise>;
 
+const SPORT: Record<number, string> = { 0: "generic", 1: "running", 2: "cycling", 4: "fitness_equipment", 5: "swimming", 10: "training", 11: "walking", 17: "hiking" };
+const DURATION = ["time", "distance", "hr_less_than", "hr_greater_than", "calories", "open", "repeat_until_steps_cmplt"];
+
+const scaled = (v: unknown, div: number, digits = 1) => {
+  const n = num(v);
+  return n === undefined ? undefined : Math.round((n / div) * 10 ** digits) / 10 ** digits;
+};
+
+/** Running form and other extras shared by session (field numbers differ) and lap messages. */
+function dynamics(m: Msg, f: { vo: number; gct: number; vr: number; bal: number; step: number; resp: number }) {
+  const step = scaled(m[f.step], 10000, 2); // 0.1 mm → m
+  return {
+    vertical_oscillation_cm: scaled(m[f.vo], 100),
+    ground_contact_ms: scaled(m[f.gct], 10, 0),
+    vertical_ratio_pct: scaled(m[f.vr], 100),
+    gct_balance_left_pct: scaled(m[f.bal], 100),
+    step_length_m: step,
+    respiration_brpm: scaled(m[f.resp], 100),
+  };
+}
+
+/** Planned duration and target of a workout step, in words a coach reads. */
+function stepPlan(st: Msg, isRun: boolean) {
+  const dType = num(st[1]), dVal = num(st[2]);
+  const tType = num(st[3]), tVal = num(st[4]), lo = num(st[5]), hi = num(st[6]);
+  let duration: string | undefined;
+  if (dType === 0 && dVal) duration = `${Math.round(dVal / 1000)} s`;
+  else if (dType === 1 && dVal) duration = `${Math.round(dVal / 100)} m`;
+  else if (dType === 2 && dVal) duration = `until HR < ${dVal > 100 ? dVal - 100 : dVal + "%"}`;
+  else if (dType === 3 && dVal) duration = `until HR > ${dVal > 100 ? dVal - 100 : dVal + "%"}`;
+  else if (dType === 5) duration = "lap button";
+  else if (dType === 6) duration = `repeat from step ${dVal} × ${tVal}`;
+  else if (dType === 28 && dVal) duration = `${dVal} reps`;
+  else if (dType !== undefined) duration = DURATION[dType] ?? `type ${dType}`;
+
+  let target: string | undefined;
+  if (dType !== 6) {
+    if (tType === 0) {
+      if (lo && hi) target = isRun ? `pace ${pace(1000 / (hi / 1000))}–${pace(1000 / (lo / 1000))}/km` : `${r1((lo / 1000) * 3.6)}–${r1((hi / 1000) * 3.6)} km/h`;
+      else if (tVal) target = `speed zone ${tVal}`;
+    } else if (tType === 1) {
+      if (lo && hi) target = lo > 100 ? `HR ${lo - 100}–${hi - 100}` : `HR ${lo}–${hi}% of max`;
+      else if (tVal) target = `HR zone ${tVal}`;
+    } else if (tType === 3 && lo && hi) target = `cadence ${lo}–${hi}`;
+    else if (tType === 4) {
+      if (lo && hi) target = lo > 1000 ? `power ${lo - 1000}–${hi - 1000} W` : `power ${lo}–${hi}% FTP`;
+      else if (tVal) target = `power zone ${tVal}`;
+    }
+  }
+  return { duration, target, notes: typeof st[8] === "string" ? st[8] : undefined };
+}
+
+/** Minutes in each HR zone (zone 0 = below zone 1) from a time_in_zone message. */
+function zoneMinutes(z: Msg | undefined) {
+  const t = z?.[2];
+  return Array.isArray(t) ? t.map((ms) => r1(ms / 60000)) : undefined;
+}
+
+function prune<T extends Record<string, unknown>>(o: T): T {
+  for (const k of Object.keys(o)) if (o[k] === undefined) delete o[k];
+  return o;
+}
+
 export function summarise(fit: FitData, opts: { kmSplits?: boolean } = {}) {
   const s = fit.sessions[0] ?? {};
   const sport = num(s[5]);
   const isRun = sport === 1 || sport === 11; // running, walking
-  const stepNames = new Map<number, { name?: string; intensity?: string }>();
+  const steps = new Map<number, { name?: string; intensity?: string; duration?: string; target?: string; notes?: string }>();
   for (const st of fit.steps) {
     const idx = num(st[254]);
-    if (idx !== undefined) stepNames.set(idx, { name: st[0] as string | undefined, intensity: INTENSITY[num(st[7]) ?? -1] });
+    if (idx !== undefined) steps.set(idx, { name: st[0] as string | undefined, intensity: INTENSITY[num(st[7]) ?? -1], ...stepPlan(st, isRun) });
+  }
+  const lapZones = new Map<number, Msg>();
+  let sessionZones: Msg | undefined;
+  for (const z of fit.zones) {
+    if (num(z[0]) === MSG_LAP && num(z[1]) !== undefined) lapZones.set(z[1] as number, z);
+    else if (num(z[0]) === MSG_SESSION) sessionZones ??= z;
   }
 
   const laps = fit.laps.map((l, i) => {
     const dist = num(l[9]) !== undefined ? (l[9] as number) / 100 : undefined;
     const timer = num(l[8]) !== undefined ? (l[8] as number) / 1000 : undefined;
     const speed = speedOf(l, 110, 13);
-    const step = num(l[71]) !== undefined ? stepNames.get(l[71] as number) : undefined;
-    return {
+    const step = num(l[71]) !== undefined ? steps.get(l[71] as number) : undefined;
+    return prune({
       lap: i + 1,
       type: INTENSITY[num(l[23]) ?? 0] ?? "active",
       workout_step: step?.name,
+      planned: step && (step.duration || step.target) ? prune({ duration: step.duration, target: step.target }) : undefined,
       trigger: LAP_TRIGGER[num(l[24]) ?? -1],
       distance_m: dist === undefined ? undefined : Math.round(dist),
       time_s: timer === undefined ? undefined : Math.round(timer),
@@ -260,24 +367,42 @@ export function summarise(fit: FitData, opts: { kmSplits?: boolean } = {}) {
       speed_kmh: !isRun && speed ? r1(speed * 3.6) : undefined,
       avg_hr: num(l[15]),
       max_hr: num(l[16]),
+      hr_zone_min: zoneMinutes(lapZones.get(num(l[254]) ?? i)),
       cadence_spm: cadenceSpm(l, 17, 80, isRun),
       avg_power_w: num(l[19]),
       ascent_m: num(l[21]),
       descent_m: num(l[22]),
-    };
+      ...prune(dynamics(l, { vo: 77, gct: 79, vr: 118, bal: 119, step: 120, resp: 136 })),
+    });
   });
 
-  const result: Record<string, unknown> = {
-    sport: sport === 1 ? "running" : sport,
+  const boundaries = sessionZones?.[6];
+  const result: Record<string, unknown> = prune({
+    sport: sport === undefined ? undefined : SPORT[sport] ?? sport,
     start: iso(num(s[2])),
     distance_km: num(s[9]) !== undefined ? r1((s[9] as number) / 100000) : undefined,
     moving_time_s: num(s[8]) !== undefined ? Math.round((s[8] as number) / 1000) : undefined,
     elapsed_time_s: num(s[7]) !== undefined ? Math.round((s[7] as number) / 1000) : undefined,
     avg_hr: num(s[16]),
     max_hr: num(s[17]),
+    avg_cadence_spm: cadenceSpm(s, 18, 92, isRun),
+    avg_power_w: num(s[20]),
+    ascent_m: num(s[22]),
+    aerobic_te: scaled(s[24], 10),
+    anaerobic_te: scaled(s[137], 10),
+    training_load: scaled(s[168], 65536, 0),
+    avg_temperature_c: num(s[57]),
+    feel_0_100: num(s[192]),
+    rpe_0_10: scaled(s[193], 10),
+    ...prune(dynamics(s, { vo: 89, gct: 91, vr: 132, bal: 133, step: 134, resp: 169 })),
+    hr_zone_min: zoneMinutes(sessionZones),
+    hr_zone_upper_bpm: Array.isArray(boundaries) ? boundaries : undefined,
+    workout_steps: steps.size
+      ? [...steps.entries()].sort((a, b) => a[0] - b[0]).map(([idx, st]) => prune({ step: idx, name: st.name, intensity: st.intensity, duration: st.duration, target: st.target, notes: st.notes }))
+      : undefined,
     lap_count: laps.length,
     laps,
-  };
+  });
 
   if (opts.kmSplits !== false && fit.records.t.length > 1) {
     result.km_splits = kmSplits(fit.records);
@@ -463,5 +588,68 @@ export function strengthSets(fit: FitData) {
       "rest_after_s is the rest period that followed that set; 'at' is minutes:seconds from the start of the activity.",
     exercises,
     sets,
+  };
+}
+
+// ---------------------------------------------------------------------------- per-second stream
+
+const MAX_STREAM_ROWS = 720;
+
+/**
+ * The per-second data averaged into fixed time buckets, as compact columns: elapsed time, distance, pace,
+ * HR, cadence, power, altitude and (when the watch or a HRM-Pro/RD pod records them) running dynamics.
+ */
+export function activityStream(fit: FitData, intervalS: number) {
+  const R = fit.records;
+  const x = R.x;
+  const s = fit.sessions[0] ?? {};
+  const isRun = num(s[5]) === 1 || num(s[5]) === 11;
+  const t0 = R.t.find((t) => !Number.isNaN(t));
+  if (t0 === undefined) return { note: "This activity has no per-second records." };
+  const span = (R.t[R.t.length - 1] ?? t0) - t0;
+  const interval = Math.max(intervalS, Math.ceil(span / MAX_STREAM_ROWS));
+
+  type Col = { name: string; get: (i: number) => number; fmt: (v: number) => number | string | null };
+  const r = (d: number) => (v: number) => Math.round(v * 10 ** d) / 10 ** d;
+  const cols: Col[] = [
+    { name: "hr", get: (i) => R.hr[i], fmt: r(0) },
+    { name: isRun ? "pace_per_km" : "speed_kmh", get: (i) => R.spd[i], fmt: (v) => (isRun ? pace(v > 0.3 ? 1000 / v : undefined) ?? null : r(1)(v * 3.6)) },
+    { name: "altitude_m", get: (i) => R.alt[i], fmt: r(0) },
+  ];
+  if (x) {
+    cols.push(
+      { name: "cadence_spm", get: (i) => (Number.isNaN(x.cad[i]) ? NaN : (x.cad[i] + (Number.isNaN(x.fcad[i]) ? 0 : x.fcad[i])) * (isRun ? 2 : 1)), fmt: r(0) },
+      { name: "power_w", get: (i) => x.pwr[i], fmt: r(0) },
+      { name: "ground_contact_ms", get: (i) => x.gct[i], fmt: r(0) },
+      { name: "vertical_oscillation_cm", get: (i) => x.vo[i] / 10, fmt: r(1) },
+      { name: "vertical_ratio_pct", get: (i) => x.vr[i], fmt: r(1) },
+      { name: "step_length_m", get: (i) => x.stepLen[i] / 1000, fmt: r(2) },
+      { name: "respiration_brpm", get: (i) => x.resp[i], fmt: r(0) },
+      { name: "temperature_c", get: (i) => x.temp[i], fmt: r(0) },
+    );
+  }
+
+  const rows: (number | string | null)[][] = [];
+  let i = 0;
+  while (i < R.t.length) {
+    if (Number.isNaN(R.t[i])) { i++; continue; }
+    const bucket = Math.floor((R.t[i] - t0) / interval);
+    const sums = cols.map(() => 0), ns = cols.map(() => 0);
+    let lastD = NaN;
+    for (; i < R.t.length && (Number.isNaN(R.t[i]) || Math.floor((R.t[i] - t0) / interval) === bucket); i++) {
+      cols.forEach((c, k) => { const v = c.get(i); if (!Number.isNaN(v)) { sums[k] += v; ns[k]++; } });
+      if (!Number.isNaN(R.d[i])) lastD = R.d[i];
+    }
+    rows.push([mmss(bucket * interval), Number.isNaN(lastD) ? null : Math.round(lastD / 10) / 100, ...cols.map((c, k) => (ns[k] ? c.fmt(sums[k] / ns[k]) : null))]);
+  }
+
+  // Drop columns the device never recorded.
+  const names = ["elapsed", "distance_km", ...cols.map((c) => c.name)];
+  const keep = names.map((_, k) => k < 2 || rows.some((row) => row[k] !== null));
+  return {
+    interval_s: interval,
+    note: "Each row averages one interval. elapsed is minutes:seconds from the first record and includes pauses; distance_km is the distance at the end of the interval.",
+    columns: names.filter((_, k) => keep[k]),
+    rows: rows.map((row) => row.filter((_, k) => keep[k])),
   };
 }

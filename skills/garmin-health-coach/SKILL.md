@@ -31,6 +31,12 @@ Three tools do most of the work:
 - **`get_activity_splits`**: the lap-by-lap story of one session from its FIT file (warm-up,
   each interval, recoveries, cool-down), plus per-km splits and HR drift. Use it whenever the user
   asks how a specific run went, or to check an interval session against its plan.
+- **`get_activity_stream`**: the same FIT file as a time series (HR, pace, cadence, power, running
+  dynamics). Use it to see HR drift inside a rep, pacing on a hill, or form fading late in a long run.
+- **`get_training_readiness`**, **`get_training_status`**, **`get_health_status`**,
+  **`get_performance_metrics`**: Garmin's own readiness, load, overnight health and race/threshold
+  estimates. Garmin may not serve them to every Personal API key; if one answers 403/404, say so and
+  fall back to sleep, HRV and resting HR.
 - **`get_strength_sets`**: every set of one strength session from its FIT file, in order, with
   exercise, reps, weight, duration and HR, plus the length of each rest. Use it when the user asks
   how long they rested or how a specific gym session went set by set.
