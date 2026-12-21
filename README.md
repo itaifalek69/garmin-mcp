@@ -60,7 +60,7 @@ Claude ──OAuth (GitHub sign-in, only you)──▶ Worker /mcp ──Bearer 
 | `get_training_readiness`, `get_training_status`, `get_health_status`, `get_respiration`, `get_performance_metrics`, `get_personal_records` | Readiness, training status and load, overnight health status, breathing rate, race predictions, lactate threshold, Endurance/Hill Score, PRs. These use Garmin Connect endpoints that Garmin doesn't document for the Personal API, so some may answer 403/404 |
 | `garmin_api_get` | Any other read-only Garmin Connect endpoint, as raw JSON |
 | `get_heart_rate_zones`, `get_profile_settings` | Settings |
-| `intervals_upsert_workout`, `intervals_delete_workout`, `intervals_list_planned` | *Optional (Intervals.icu).* Plan structured workouts that sync to your Garmin watch |
+| `intervals_upsert_workout`, `intervals_delete_workout`, `intervals_list_planned`, `intervals_set_run_threshold` | *Optional (Intervals.icu).* Plan structured workouts that sync to your Garmin watch |
 | `intervals_get_fitness`, `intervals_api_get` | *Optional (Intervals.icu).* Fitness (CTL), fatigue (ATL), form and ramp rate per day; any other Intervals.icu read |
 
 Date-range tools accept up to a year. Garmin's API only allows 28 days per request, so the server
@@ -165,8 +165,9 @@ Worker has a custom domain as well as `workers.dev`.
 4. Add them as the `INTERVALS_API_KEY` and `INTERVALS_ATHLETE_ID` secrets, then reconnect the connector in
    Claude so it sees the new tools. Without `INTERVALS_API_KEY` these tools don't appear.
 
-Heart-rate targets reach the watch most reliably; pace targets have occasionally been dropped on the way
-to Garmin, so check the first workout on the watch.
+Pace targets only reach the watch when a **Run threshold pace** is set in Intervals.icu (Settings → Run,
+or ask Claude to use `intervals_set_run_threshold`). Without it Intervals.icu drops them and the watch shows
+"No target", so `intervals_upsert_workout` refuses pace targets until it is set.
 
 ## Security notes
 
