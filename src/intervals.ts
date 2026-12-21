@@ -74,6 +74,24 @@ function eventRow(e: any) {
   };
 }
 
+/** The athlete's Run sport settings (threshold pace in m/s, LTHR), or undefined if there are none. */
+async function runSettings(env: Env): Promise<{ id: number; threshold_pace?: number; lthr?: number } | undefined> {
+  const all = (await call(env, "GET", "/athlete/{athlete}/sport-settings")) as unknown[] | null;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  return (all ?? []).find((s: any) => Array.isArray(s?.types) && s.types.includes("Run")) as never;
+}
+
+const secPerKm = (mps: number) => {
+  const s = Math.round(1000 / mps);
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}/km`;
+};
+
+function shiftDate(day: string, days: number): string {
+  const d = new Date(`${day}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
+
 const WORKOUT_SYNTAX =
   "Write the steps in Intervals.icu workout text, one step per line starting with '- ', sections separated by a blank line. " +
   "Durations: 10m, 90s, 1h; distances: 400mtr, 1km, 2.5km (bare 'm' means minutes). Repeats: a line like '6x' or 'Main set 6x' " +
@@ -81,7 +99,8 @@ const WORKOUT_SYNTAX =
   "('95-100% Pace'), pace zones ('Z2 Pace'), HR zones ('Z2 HR') or % of LTHR ('85-90% LTHR'). Text before the duration is the " +
   "step cue shown on the watch. Example:\n" +
   "Warm-up\n- 15m Z2 HR\n\nMain set 6x\n- 800mtr 3:40/km Pace\n- 2m Z1 HR\n\nCool-down\n- 10m Z2 HR\n" +
-  "Pace targets sometimes get dropped on the way to Garmin; HR targets are the most reliable. Check parsed_steps in the reply (or in intervals_list_planned): 0 or missing means Intervals did not understand the text.";
+  "Pace targets only reach Garmin when a Run threshold pace is set in Intervals.icu (see intervals_set_run_threshold); " +
+  "without it Intervals.icu silently drops them, so this tool refuses pace targets until one is set. Check parsed_steps in the reply (or in intervals_list_planned): 0 or missing means Intervals did not understand the text.";
 
 /** Registers the Intervals.icu tools on the MCP server. Only called when INTERVALS_API_KEY is set. */
 export function registerIntervalsTools(server: McpServer, env: Env): void {
@@ -145,7 +164,8 @@ export function registerIntervalsTools(server: McpServer, env: Env): void {
       description:
         "Create or replace a structured planned workout on the Intervals.icu calendar. Intervals.icu then sends it to " +
         "the Garmin Connect calendar and the watch (within its 7-day window, once a day; the user can also sync from " +
-        "Intervals.icu). Calling again with the same external_id replaces the workout instead of adding a second one. " +
+        "Intervals.icu). Calling again with the same external_id deletes the old workout and creates it again (an in-place " +
+        "update would not be re-sent to Garmin), so there is never a duplicate. " +
         WORKOUT_SYNTAX,
       inputSchema: {
         date: date.describe("Day of the workout (YYYY-MM-DD)"),
@@ -159,21 +179,80 @@ export function registerIntervalsTools(server: McpServer, env: Env): void {
     },
     (async (a: { date: string; time?: string; name: string; type: string; description: string; external_id?: string }) => {
       try {
+        const externalId = a.external_id ?? `coach-${a.date}-${a.type.toLowerCase()}`;
+        let threshold: string | undefined;
+        if (a.type === "Run" && /\bpace\b/i.test(a.description)) {
+          const run = await runSettings(env);
+          if (!run?.threshold_pace) {
+            throw new IntervalsError(400,
+              "This workout has pace targets, but no Run threshold pace is set in Intervals.icu, so Intervals.icu would drop " +
+              "them on the way to Garmin. Set one first with intervals_set_run_threshold (or Intervals.icu Settings > Run), " +
+              "or use HR targets.");
+          }
+          threshold = secPerKm(run.threshold_pace);
+        }
+        // Delete any earlier version (same external_id, within two weeks either side) so Garmin gets a fresh copy.
+        const nearby = (await call(env, "GET", "/athlete/{athlete}/events", {
+          oldest: shiftDate(a.date, -14), newest: shiftDate(a.date, 14),
+        })) as { id: number; external_id?: string }[] | null;
+        const replaced: number[] = [];
+        for (const old of nearby ?? []) {
+          if (old.external_id === externalId) {
+            await call(env, "DELETE", `/athlete/{athlete}/events/${old.id}`);
+            replaced.push(old.id);
+          }
+        }
         const event = {
           category: "WORKOUT",
           start_date_local: `${a.date}T${a.time ?? "00:00"}:00`,
           type: a.type,
           name: a.name,
           description: a.description,
-          external_id: a.external_id ?? `coach-${a.date}-${a.type.toLowerCase()}`,
+          external_id: externalId,
         };
-        const saved = (await call(env, "POST", "/athlete/{athlete}/events/bulk", { upsert: true }, [event])) as unknown[] | null;
+        const saved = (await call(env, "POST", "/athlete/{athlete}/events/bulk", {}, [event])) as unknown[] | null;
         const row = Array.isArray(saved) && saved[0] ? eventRow(saved[0]) : null;
         return text({
           saved: row,
+          replaced_event_ids: replaced.length ? replaced : undefined,
+          run_threshold_pace: threshold,
           note: row && !row.parsed_steps && a.type !== "WeightTraining"
             ? "No parsed steps came back. Check with intervals_list_planned; if still none, fix the workout text syntax."
             : "Saved. It reaches Garmin within Intervals.icu's 7-day upload window.",
+        });
+      } catch (err) {
+        return failure(err);
+      }
+    }) as never,
+  );
+
+  server.registerTool(
+    "intervals_set_run_threshold",
+    {
+      description:
+        "Set the Run threshold pace (and optionally LTHR) in Intervals.icu. Intervals.icu needs a threshold pace to send " +
+        "pace targets to Garmin, and derives the pace zones from it. Workouts already planned keep the old export: " +
+        "push them again with intervals_upsert_workout.",
+      inputSchema: {
+        threshold_pace: z.string().regex(/^\d{1,2}:\d{2}$/, "Use m:ss per km, e.g. 4:25").describe("Threshold pace per km, m:ss"),
+        lthr: z.number().int().min(100).max(220).optional().describe("Lactate threshold heart rate (bpm), optional"),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    },
+    (async (a: { threshold_pace: string; lthr?: number }) => {
+      try {
+        const run = await runSettings(env);
+        if (!run) throw new IntervalsError(404, "No Run sport settings found in Intervals.icu. Add Run under Settings first.");
+        const [m, sec] = a.threshold_pace.split(":").map(Number);
+        const mps = 1000 / (m * 60 + sec);
+        const body: Record<string, number> = { threshold_pace: Math.round(mps * 10000) / 10000 };
+        if (a.lthr) body.lthr = a.lthr;
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const saved = (await call(env, "PUT", `/athlete/{athlete}/sport-settings/${run.id}`, {}, body)) as any;
+        return text({
+          threshold_pace: saved?.threshold_pace ? secPerKm(saved.threshold_pace) : a.threshold_pace,
+          lthr: saved?.lthr ?? a.lthr,
+          note: "Saved. Re-push planned runs with intervals_upsert_workout so Garmin gets the pace targets.",
         });
       } catch (err) {
         return failure(err);
