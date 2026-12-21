@@ -51,6 +51,10 @@ Claude ──OAuth (GitHub sign-in, only you)──▶ Worker /mcp ──Bearer 
 | `search_activities`, `get_activity`, `get_activity_workouts`, `list_activity_types` | Workouts, including strength sets and reps |
 | `get_training_log`, `get_activity_splits` | Compact activity log; lap-by-lap and per-km splits from the FIT file |
 | `get_strength_sets` | Every strength set from the FIT file: exercise, reps, weight, duration, HR, and the rest between sets |
+| `get_activity_stream` | Second-by-second HR, pace, cadence, power, altitude and running dynamics from the FIT file, averaged into buckets |
+| `get_hrv_detail`, `get_nutrition_log`, `get_wellness_activities` | One night's HRV readings, logged food, auto-detected activity |
+| `get_training_readiness`, `get_training_status`, `get_health_status`, `get_respiration`, `get_performance_metrics`, `get_personal_records` | Readiness, training status and load, overnight health status, breathing rate, race predictions, lactate threshold, Endurance/Hill Score, PRs. These use Garmin Connect endpoints that Garmin doesn't document for the Personal API, so some may answer 403/404 |
+| `garmin_api_get` | Any other read-only Garmin Connect endpoint, as raw JSON |
 | `get_heart_rate_zones`, `get_profile_settings` | Settings |
 
 Date-range tools accept up to a year. Garmin's API only allows 28 days per request, so the server
