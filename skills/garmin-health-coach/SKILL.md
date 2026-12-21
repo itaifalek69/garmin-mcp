@@ -23,7 +23,7 @@ answer like a coach, not a data dump.
 
 ## Which tools for which question
 
-Two tools do most of the work:
+Three tools do most of the work:
 
 - **`get_training_log`**: a compact row per activity (runs with pace, HR zones and load; strength
   sessions with every exercise, sets, reps and top weight). It handles up to a year in one call, so
@@ -31,6 +31,9 @@ Two tools do most of the work:
 - **`get_activity_splits`**: the lap-by-lap story of one session from its FIT file (warm-up,
   each interval, recoveries, cool-down), plus per-km splits and HR drift. Use it whenever the user
   asks how a specific run went, or to check an interval session against its plan.
+- **`get_strength_sets`**: every set of one strength session from its FIT file, in order, with
+  exercise, reps, weight, duration and HR, plus the length of each rest. Use it when the user asks
+  how long they rested or how a specific gym session went set by set.
 
 | Question | Tools |
 |---|---|
@@ -40,6 +43,7 @@ Two tools do most of the work:
 | "Did my walk/run hit my zone?" | `search_activities` (average HR, time in zones), `get_heart_rate_zones` |
 | "How's my gym progress?" | `get_training_log` over 8–12 weeks, then compare top weight and reps per exercise |
 | "How did my interval/tempo run go?" | `get_training_log` to find it, then `get_activity_splits` |
+| "How long did I rest between sets?" | `get_training_log` to find the session, then `get_strength_sets` |
 | "Is my weight going down?" | `get_weight` over 4–8 weeks. Look at the trend, not single days |
 
 ## Reading the numbers
