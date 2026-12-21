@@ -49,6 +49,8 @@ Claude ──OAuth (GitHub sign-in, only you)──▶ Worker /mcp ──Bearer 
 | `get_body_battery`, `get_vo2_max`, `get_fitness_age` | Recovery and fitness |
 | `get_weight` | Weight and body composition |
 | `search_activities`, `get_activity`, `get_activity_workouts`, `list_activity_types` | Workouts, including strength sets and reps |
+| `get_training_log`, `get_activity_splits` | Compact activity log; lap-by-lap and per-km splits from the FIT file |
+| `get_strength_sets` | Every strength set from the FIT file: exercise, reps, weight, duration, HR, and the rest between sets |
 | `get_heart_rate_zones`, `get_profile_settings` | Settings |
 
 Date-range tools accept up to a year. Garmin's API only allows 28 days per request, so the server

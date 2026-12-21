@@ -1,8 +1,10 @@
 // Lean reader for Garmin activity files (ZIP → FIT) that runs inside a Cloudflare Worker.
 //
-// It decodes only the messages a coach needs (session, laps, workout steps, and a few
-// fields of each per-second record) and skips everything else by length, so a one-hour
+// It decodes only the messages a coach needs (session, laps, workout steps, strength sets,
+// and a few fields of each per-second record) and skips everything else by length, so a one-hour
 // run costs a few milliseconds of CPU – the free Workers plan allows 10 ms per request.
+
+import { EXERCISE_CATEGORY, EXERCISE_NAME } from "./exercises";
 
 const FIT_EPOCH = 631065600; // 1989-12-31T00:00:00Z in Unix seconds
 
@@ -10,6 +12,7 @@ const MSG_SESSION = 18;
 const MSG_LAP = 19;
 const MSG_RECORD = 20;
 const MSG_WORKOUT_STEP = 27;
+const MSG_SET = 225;
 
 const INTENSITY = ["active", "rest", "warmup", "cooldown", "recovery", "interval", "other"];
 const LAP_TRIGGER = ["manual", "time", "distance", "position_start", "position_lap", "position_waypoint", "position_marked", "session_end", "fitness_equipment"];
@@ -61,9 +64,19 @@ type Field = { num: number; size: number; base: number };
 type Def = { global: number; little: boolean; fields: Field[]; devSize: number; total: number; wanted: boolean; rec?: RecLayout };
 type Slot = { off: number; f: Field } | undefined;
 type RecLayout = { ts: Slot; dist: Slot; hr: Slot; alt: Slot; altEnh: Slot; spd: Slot; spdEnh: Slot };
-type Msg = Record<number, number | string | undefined>;
+type Msg = Record<number, number | string | number[] | undefined>;
 
-const WANTED = new Set([MSG_SESSION, MSG_LAP, MSG_RECORD, MSG_WORKOUT_STEP]);
+const WANTED = new Set([MSG_SESSION, MSG_LAP, MSG_RECORD, MSG_WORKOUT_STEP, MSG_SET]);
+
+/** uint16 array field (set.category / set.category_subtype), invalid entries dropped. */
+function readU16Array(dv: DataView, off: number, f: Field, little: boolean): number[] | undefined {
+  const out: number[] = [];
+  for (let i = 0; i + 2 <= f.size; i += 2) {
+    const v = dv.getUint16(off + i, little);
+    if (v !== 0xffff) out.push(v);
+  }
+  return out.length ? out : undefined;
+}
 
 function readValue(dv: DataView, bytes: Uint8Array, off: number, f: Field, little: boolean): number | string | undefined {
   switch (f.base) {
@@ -87,12 +100,12 @@ function readValue(dv: DataView, bytes: Uint8Array, off: number, f: Field, littl
 
 /** Per-second samples as columns (NaN = missing): time (FIT s), distance m, HR, altitude m, speed m/s. */
 export type Records = { t: number[]; d: number[]; hr: number[]; alt: number[]; spd: number[] };
-export type FitData = { sessions: Msg[]; laps: Msg[]; steps: Msg[]; records: Records };
+export type FitData = { sessions: Msg[]; laps: Msg[]; steps: Msg[]; sets: Msg[]; records: Records };
 
 export function decodeFit(bytes: Uint8Array, opts: { records?: boolean } = {}): FitData {
   const wantRecords = opts.records !== false;
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const out: FitData = { sessions: [], laps: [], steps: [], records: { t: [], d: [], hr: [], alt: [], spd: [] } };
+  const out: FitData = { sessions: [], laps: [], steps: [], sets: [], records: { t: [], d: [], hr: [], alt: [], spd: [] } };
   let fileStart = 0;
 
   // A download can hold several chained FIT files; read them all.
@@ -172,8 +185,11 @@ export function decodeFit(bytes: Uint8Array, opts: { records?: boolean } = {}): 
 
       const msg: Msg = {};
       let q = p;
+      const isSet = def.global === MSG_SET;
       for (const f of def.fields) {
-        msg[f.num] = readValue(dv, bytes, q, f, def.little);
+        msg[f.num] = isSet && (f.num === 7 || f.num === 8) && (f.base === 0x84 || f.base === 0x8b)
+          ? readU16Array(dv, q, f, def.little)
+          : readValue(dv, bytes, q, f, def.little);
         q += f.size;
       }
       p += def.total;
@@ -182,6 +198,7 @@ export function decodeFit(bytes: Uint8Array, opts: { records?: boolean } = {}): 
 
       if (def.global === MSG_LAP) out.laps.push(msg);
       else if (def.global === MSG_SESSION) out.sessions.push(msg);
+      else if (isSet) out.sets.push(msg);
       else out.steps.push(msg);
     }
     fileStart = end + 2; // skip file CRC
@@ -319,4 +336,132 @@ function hrDrift(R: Records) {
   const eff = (a: number, b: number) => { let x = 0, y = 0; for (let i = a; i < b; i++) { x += s[i]; y += h[i]; } return x / y; };
   const e1 = eff(0, half), e2 = eff(half, s.length);
   return { decoupling_pct: r1(((e1 - e2) / e1) * 100), note: "Below ~5% on a steady run means good aerobic durability. Not meaningful for interval sessions." };
+}
+
+// ---------------------------------------------------------------------------- strength sets
+
+const SET_TYPE = ["rest", "active"];
+const UNKNOWN_CATEGORY = 65534;
+
+function exerciseOf(m: Msg): { exercise?: string; category?: string } {
+  const cats = Array.isArray(m[7]) ? (m[7] as number[]) : [];
+  const subs = Array.isArray(m[8]) ? (m[8] as number[]) : [];
+  const c = cats[0];
+  if (c === undefined || c === UNKNOWN_CATEGORY) return {};
+  const category = EXERCISE_CATEGORY[c] ?? `category ${c}`;
+  const sub = subs[0];
+  const name = sub === undefined ? undefined : EXERCISE_NAME[c]?.[sub];
+  return { exercise: name || category, category };
+}
+
+const mmss = (s: number) => `${Math.floor(s / 60)}:${String(Math.round(s % 60)).padStart(2, "0")}`;
+
+/**
+ * Every set of a strength activity as the watch recorded it: active sets with reps, weight and exercise,
+ * and the rest periods between them, with HR from the per-second records.
+ */
+export function strengthSets(fit: FitData) {
+  const s = fit.sessions[0] ?? {};
+  const sessionStart = num(s[2]);
+  const stepNames = new Map<number, string>();
+  for (const st of fit.steps) {
+    const idx = num(st[254]);
+    if (idx !== undefined && typeof st[0] === "string") stepNames.set(idx, st[0]);
+  }
+
+  const R = fit.records;
+  // HR over [from, to] in FIT seconds; records are in time order.
+  let cursor = 0;
+  const hrIn = (from: number, to: number) => {
+    while (cursor > 0 && R.t[cursor - 1] >= from) cursor--;
+    while (cursor < R.t.length && !(R.t[cursor] >= from)) cursor++;
+    let sum = 0, n = 0, max = 0, first: number | undefined, last: number | undefined;
+    for (let i = cursor; i < R.t.length && R.t[i] <= to; i++) {
+      const hr = R.hr[i];
+      if (Number.isNaN(hr)) continue;
+      sum += hr; n++; if (hr > max) max = hr;
+      first ??= hr; last = hr;
+    }
+    return n ? { avg: Math.round(sum / n), max, first, last } : undefined;
+  };
+
+  const raw = fit.sets
+    .map((m) => {
+      const durS = num(m[0]) !== undefined ? (m[0] as number) / 1000 : undefined;
+      const end = num(m[254]);
+      const start = num(m[6]) ?? (end !== undefined && durS !== undefined ? end - durS : undefined);
+      return { m, start, durS };
+    })
+    .sort((a, b) => (a.start ?? 0) - (b.start ?? 0));
+
+  const sets = raw.map(({ m, start, durS }) => {
+    const type = SET_TYPE[num(m[5]) ?? -1] ?? "unknown";
+    const hr = start !== undefined && durS !== undefined ? hrIn(start, start + durS) : undefined;
+    const row: Record<string, unknown> = {
+      type,
+      at: start !== undefined && sessionStart !== undefined ? mmss(Math.max(0, start - sessionStart)) : undefined,
+      start: iso(start),
+      duration_s: durS === undefined ? undefined : Math.round(durS),
+    };
+    if (type === "active") {
+      const step = num(m[11]);
+      Object.assign(row, {
+        ...exerciseOf(m),
+        workout_step: step === undefined ? undefined : stepNames.get(step),
+        reps: num(m[3]),
+        weight_kg: num(m[4]) !== undefined ? r1((m[4] as number) / 16) : undefined,
+        avg_hr: hr?.avg,
+        max_hr: hr?.max,
+      });
+    } else if (hr) {
+      Object.assign(row, { hr_start: hr.first, hr_end: hr.last });
+    }
+    return row;
+  });
+
+  // Attach the rest that follows each active set, and number the active sets.
+  let setNo = 0;
+  for (let i = 0; i < sets.length; i++) {
+    if (sets[i].type !== "active") continue;
+    sets[i] = { set: ++setNo, ...sets[i] };
+    // The rest after the last set is usually just the time until the watch was stopped, so it is left out.
+    const next = sets[i + 1];
+    const moreSets = sets.slice(i + 2).some((y) => y.type === "active");
+    if (next?.type === "rest" && moreSets) sets[i].rest_after_s = next.duration_s;
+  }
+
+  // Group consecutive active sets of the same exercise.
+  const exercises: { exercise: string; sets: number; reps: (number | null)[]; weight_kg: (number | null)[]; rest_after_s: (number | null)[] }[] = [];
+  for (const row of sets) {
+    if (row.type !== "active") continue;
+    const name = String(row.workout_step ?? row.exercise ?? "unknown");
+    let g = exercises[exercises.length - 1];
+    if (!g || g.exercise !== name) exercises.push((g = { exercise: name, sets: 0, reps: [], weight_kg: [], rest_after_s: [] }));
+    g.sets++;
+    g.reps.push((row.reps as number | undefined) ?? null);
+    g.weight_kg.push((row.weight_kg as number | undefined) ?? null);
+    g.rest_after_s.push((row.rest_after_s as number | undefined) ?? null);
+  }
+
+  const active = sets.filter((x) => x.type === "active");
+  const rests = active.map((x) => x.rest_after_s as number | undefined).filter((x): x is number => x !== undefined);
+  const restTotal = rests.reduce((a, x) => a + x, 0);
+  for (const row of sets) for (const k of Object.keys(row)) if (row[k] === undefined) delete row[k];
+
+  return {
+    sport: num(s[5]),
+    start: iso(sessionStart),
+    elapsed_time_s: num(s[7]) !== undefined ? Math.round((s[7] as number) / 1000) : undefined,
+    avg_hr: num(s[16]),
+    max_hr: num(s[17]),
+    active_sets: active.length,
+    total_reps: active.reduce((a, x) => a + ((x.reps as number | undefined) ?? 0), 0),
+    avg_rest_s: rests.length ? Math.round(restTotal / rests.length) : undefined,
+    note:
+      "Exercise names and reps come from the watch's automatic detection unless the user edited them, so check them " +
+      "against the user's own log. weight_kg is whatever was entered on the watch or in Garmin Connect (0 or missing = none entered). " +
+      "rest_after_s is the rest period that followed that set; 'at' is minutes:seconds from the start of the activity.",
+    exercises,
+    sets,
+  };
 }

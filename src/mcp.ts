@@ -4,7 +4,7 @@ import { z } from "zod";
 import type { Env, Props } from "./env";
 import { allowedLogin } from "./env";
 import { garminGet, garminGetBytes, GarminError, type Query } from "./garmin";
-import { decodeFit, fitFromDownload, pace, summarise } from "./fit";
+import { decodeFit, fitFromDownload, pace, strengthSets, summarise } from "./fit";
 import { trainingLog } from "./log";
 import { chunkRange, daySpan, MAX_CHUNK_DAYS, MAX_RANGE_DAYS, mergeChunks } from "./ranges";
 
@@ -160,6 +160,32 @@ function buildServer(env: Env): McpServer {
         const fit = await fitFromDownload(zip);
         const data = decodeFit(fit, { records: args.km_splits });
         return result({ activityId: Number(args.activityId), ...summarise(data, { kmSplits: args.km_splits }) });
+      } catch (err) {
+        return failure(err);
+      }
+    }) as never,
+  );
+
+  server.registerTool(
+    "get_strength_sets",
+    {
+      description:
+        "Set-by-set breakdown of one strength activity, read from its original FIT file: every active set in order " +
+        "with exercise, reps, weight, duration and HR, and every rest period between sets with its length and HR at the " +
+        "start and end of the rest. Also groups consecutive sets by exercise with the rest after each set. Use this to " +
+        "see how long the user actually rested, how sets were paced, or which sets the watch recorded.",
+      inputSchema: { activityId },
+      annotations: { readOnlyHint: true, openWorldHint: true },
+    },
+    (async (args: { activityId: number | string }) => {
+      try {
+        const zip = await garminGetBytes(env, `/download-service/files/activity/${args.activityId}`);
+        const fit = await fitFromDownload(zip);
+        const data = decodeFit(fit);
+        if (data.sets.length === 0) {
+          throw new GarminError(404, "This activity's FIT file has no strength sets. Use get_activity_splits for runs and rides.");
+        }
+        return result({ activityId: Number(args.activityId), ...strengthSets(data) });
       } catch (err) {
         return failure(err);
       }
